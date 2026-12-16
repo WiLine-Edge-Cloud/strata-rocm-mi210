@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck --external-sources docker/*.sh scripts/*.sh
+
+      - name: python syntax
+        run: python3 -m py_compile scripts/lock-embeddings.py
+
+      - name: hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/Dockerfile
+          failure-threshold: error
+
+      - name: compose file
+        run: |
+          cp .env.example .env
+          mkdir -p secrets && echo placeholder > secrets/api-key
+          docker compose config --quiet
+          COMPOSE_PROFILES=inkling docker compose config --quiet
+
+  # The image itself is not built here: the ROCm base image and the HIP compile need more disk
+  # and time than a hosted runner offers. Build and test it on an MI210 host (docs/VALIDATION.md).

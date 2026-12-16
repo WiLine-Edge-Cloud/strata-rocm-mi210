@@ -1,0 +1,127 @@
+name: strata-mi210
+
+# Strata on one AMD Instinct MI210. One server per GPU; pick the model with COMPOSE_PROFILES in .env:
+#
+#   profile   service    model                  port
+#   qwen      qwen       Qwen3.8-Flash-Next     ${API_PORT:-8080}
+#   inkling   inkling    Inkling-2-Mini (EXPERIMENTAL, CPU backend)
+#
+# Both cannot share one GPU (same port, and Qwen fills the card). For a second GPU, copy the
+# service, change GPU_RENDER, the CPU set, the port and STRATA_NAME.
+#
+#   cp .env.example .env && scripts/init.sh        settings and API key
+#   docker compose build                           build the image (30 to 60 minutes)
+#   docker compose --profile download run --rm models
+#   docker compose up -d
+#
+# Every setting is explained in .env.example and README.md.
+
+x-server: &server
+  image: ${STRATA_IMAGE:-strata-rocm-mi210:v0.2.33-rocm10.2.0}
+  build:
+    context: ./docker
+    args:
+      INKLING: ${BUILD_INKLING:-cpu}
+      BUILD_JOBS: ${BUILD_JOBS:-8}
+  restart: unless-stopped
+  init: true
+  # A loose cap, only against a runaway. Docker counts the model files' page cache against the
+  # container, and Strata takes "limit minus usage" as the RAM it may use: with a tight cap it
+  # sees almost none and stops parking conversations.
+  mem_limit: ${STRATA_MEM_LIMIT:-56g}
+  ulimits:
+    memlock: -1
+  # Strata pins its control thread to the first core it may use and its workers to the next
+  # three. Give each server its own cores when several run on one machine.
+  cpuset: ${STRATA_CPUS:-}
+  # Only this GPU's render node is passed through; HIP sees it as device 0.
+  devices:
+    - /dev/kfd:/dev/kfd
+    - ${GPU_RENDER:-/dev/dri/renderD128}:${GPU_RENDER:-/dev/dri/renderD128}
+  group_add:
+    - video
+    - ${RENDER_GID:-render}
+  volumes:
+    - ${MODELS_DIR:-./models}:/models:ro
+    - ${STRATA_DATA_DIR:-./data}:/data
+  secrets:
+    - api_key
+  ports:
+    - ${BIND_IP:-127.0.0.1}:${API_PORT:-8080}:8080
+  logging:
+    driver: json-file
+    options:
+      max-size: 100m
+      max-file: "5"
+
+x-common-env: &common-env
+  HIP_VISIBLE_DEVICES: "0"
+  API_KEY_FILE: /run/secrets/api_key
+  STRATA_REASONING_EFFORT: ${STRATA_REASONING_EFFORT:-}
+  STRATA_REASONING_BUDGET_TOKENS: ${STRATA_REASONING_BUDGET_TOKENS:-}
+  STRATA_EXTRA_ARGS: ${STRATA_EXTRA_ARGS:-}
+
+services:
+  qwen:
+    <<: *server
+    profiles: [qwen]
+    environment:
+      <<: *common-env
+      MODEL: qwen3.8-flash-next
+      STRATA_NAME: qwen-1
+      MODEL_SHARD1: /models/${QWEN_QUANT:-UD-IQ3_XXS}/Qwen3.8-Flash-Next-${QWEN_QUANT:-UD-IQ3_XXS}-00001-of-0000${QWEN_SHARDS:-4}.gguf
+      CTX_SIZE: ${QWEN_CTX_SIZE:-262144}
+      STRATA_KV: ${STRATA_KV:-int8}
+      STRATA_SPEC: ${STRATA_SPEC:-4}
+      STRATA_MTP: ${STRATA_MTP:-auto}
+      STRATA_CONVERSATION_CACHE_MIB: ${STRATA_CONVERSATION_CACHE_MIB:-8192}
+      STRATA_VISION: ${STRATA_VISION:-gpu}
+
+  inkling:
+    <<: *server
+    profiles: [inkling]
+    environment:
+      <<: *common-env
+      MODEL: inkling-2-mini
+      STRATA_NAME: inkling-1
+      INKLING_MODEL: /models/inkling/${INKLING_FILE:-Inkling-2-Mini-SQv2-20.strata}
+      CTX_SIZE: ${INKLING_CTX_SIZE:-32768}
+
+  # Keeps Qwen's 28.8 GB embedding table locked in RAM once, shared by every server that maps
+  # it (Strata reads it through the page cache with --ple-io mmap). Needs that much free RAM.
+  embed-cache:
+    profiles: [qwen]
+    image: python:3.12-slim
+    restart: unless-stopped
+    init: true
+    cap_add:
+      - IPC_LOCK
+    volumes:
+      - ${MODELS_DIR:-./models}:/models:ro
+      - ./scripts/lock-embeddings.py:/lock-embeddings.py:ro
+    command: ["python", "/lock-embeddings.py", "/models/${QWEN_QUANT:-UD-IQ3_XXS}"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/locked"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15m
+
+  # One-off download job:  docker compose --profile download run --rm models
+  # DOWNLOAD in .env picks what: qwen, inkling or all.
+  models:
+    profiles: [download]
+    image: python:3.12-slim
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      DOWNLOAD: ${DOWNLOAD:-qwen}
+      QWEN_QUANT: ${QWEN_QUANT:-UD-IQ3_XXS}
+      INKLING_FILE: ${INKLING_FILE:-Inkling-2-Mini-SQv2-20.strata}
+    volumes:
+      - ${MODELS_DIR:-./models}:/models
+      - ./scripts/download-models.sh:/download-models.sh:ro
+    entrypoint: ["/bin/sh", "/download-models.sh"]
+
+secrets:
+  api_key:
+    file: ${API_KEY_FILE:-./secrets/api-key}
