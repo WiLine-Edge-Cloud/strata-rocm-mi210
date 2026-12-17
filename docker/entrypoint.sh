@@ -1,26 +1,31 @@
 #!/usr/bin/env bash
-# Start one Strata server on one GPU. Everything is set through environment variables;
-# compose.yaml fills them in from .env.
+# Start one Strata server on one GPU. Every setting is an environment variable with a
+# default, so a plain "docker run" needs none of them (README, "Start the container").
+# Change one with:  docker run -e NAME=value ...
 #
 # Common
 #   MODEL            qwen3.8-flash-next (default) or inkling-2-mini
 #   CTX_SIZE         context size in tokens               (default: 262144 for Qwen, 32768 for Inkling)
-#   MODEL_ALIAS      model name clients see               (default: per model)
+#   MODEL_ALIAS      model name clients see               (default: qwen3.8-Flash, inkling-2-mini)
 #   STRATA_DATA      folder for packs, draft layer, logs  (default /data)
 #   API_KEY_FILE     file holding the API key             (default /run/secrets/api_key)
-#   STRATA_NAME      name of this instance's log file     (default: the container's host name)
-#   STRATA_REASONING_EFFORT         thinking level for requests that name none: none, low, medium, high
-#   STRATA_REASONING_BUDGET_TOKENS  most thinking tokens before the server makes the model answer
+#   STRATA_NAME      name of this server's log file       (default: the GPU's render node, e.g. renderD128)
+#   STRATA_REASONING_EFFORT         thinking level for requests that name none: none, low, medium, high (default medium)
+#   STRATA_REASONING_BUDGET_TOKENS  most thinking tokens before the server makes the model answer      (default 8192)
+#                                   Set either one to an empty value to leave it to Strata.
 #   STRATA_EXTRA_ARGS               extra engine options, space-separated
 #
 # Qwen3.8-Flash-Next
-#   MODEL_SHARD1     first shard, e.g. /models/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf
+#   MODEL_QUANT      quant folder in /models                           (default UD-IQ3_XXS)
+#   MODEL_SHARD1     first shard; found in /models/<quant> when not set
 #   STRATA_KV        KV cache storage: int8, fp16, q4_0 or k8v4        (default int8)
 #   STRATA_SPEC      verify window: tokens checked ahead at once       (default 4)
 #   STRATA_MTP       auto: use the MTP draft layer in <data>/mtp/rt when it is there; off: never (default auto)
 #   STRATA_CONVERSATION_CACHE_MIB  RAM for parked conversations, MiB; 0 = off (default 8192)
 #   STRATA_VISION    image input: gpu, cpu or off                      (default gpu)
 #   MMPROJ_FILE      vision encoder (default /models/mmproj/mmproj-Qwen3.8-Flash-Next-BF16.gguf)
+#   STRATA_LOCK_EMBEDDINGS  on: keep the 28.8 GB embedding table locked in RAM while the server runs; off (default on)
+#   HIP_VISIBLE_DEVICES     which of the GPUs given to the container to use (default 0, the first)
 #
 # Inkling-2-Mini (EXPERIMENTAL: CPU backend, see README)
 #   INKLING_MODEL    the .strata pack or GGUF file (default /models/inkling/Inkling-2-Mini-SQv2-20.strata)
@@ -29,16 +34,28 @@ set -euo pipefail
 MODEL="${MODEL:-qwen3.8-flash-next}"
 DATA="${STRATA_DATA:-/data}"
 API_KEY_FILE="${API_KEY_FILE:-/run/secrets/api_key}"
-NAME="${STRATA_NAME:-$(hostname)}"
 STRATA_EXTRA_ARGS="${STRATA_EXTRA_ARGS:-}"
-STRATA_REASONING_EFFORT="${STRATA_REASONING_EFFORT:-}"
-STRATA_REASONING_BUDGET_TOKENS="${STRATA_REASONING_BUDGET_TOKENS:-}"
+# Thinking: without a cap a reply can think for tens of thousands of tokens. An empty value
+# (docker run -e STRATA_REASONING_BUDGET_TOKENS=) leaves the setting to Strata.
+STRATA_REASONING_EFFORT="${STRATA_REASONING_EFFORT-medium}"
+STRATA_REASONING_BUDGET_TOKENS="${STRATA_REASONING_BUDGET_TOKENS-8192}"
+
+# The log is named after the GPU the container was given (renderD128.log), so two containers
+# that share one data folder keep separate logs.
+RENDER_NODE="$(find /dev/dri -maxdepth 1 -name 'renderD*' 2>/dev/null | sort | head -n 1 || true)"
+NAME="${STRATA_NAME:-$(basename "${RENDER_NODE:-$MODEL}")}"
 
 log() { echo "[entrypoint] $*"; }
 die() { echo "[entrypoint] ERROR: $*" >&2; exit 1; }
 
-[ -s "$API_KEY_FILE" ] || die "API key file missing or empty: $API_KEY_FILE"
 log "$(cat /opt/strata/BUILD-INFO 2>/dev/null || echo 'build info missing')"
+# Docker creates a folder when the file given to -v does not exist: say so plainly.
+if [ ! -f "$API_KEY_FILE" ] || [ ! -s "$API_KEY_FILE" ]; then
+  die "no API key in $API_KEY_FILE: create the key file on the host before the first start and mount it there (README, \"Start the container\")"
+fi
+if ! mountpoint -q "$DATA"; then
+  log "WARNING: nothing is mounted at $DATA: the pack, the MTP draft layer and the logs will be lost with this container"
+fi
 mkdir -p "$DATA/packs" "$DATA/logs"
 
 # The engine writes one or two lines per request to this file. Keep one old copy.
@@ -47,8 +64,14 @@ if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG")" -gt 104857600 ]; then mv -f "$LOG" 
 
 case "$MODEL" in
   qwen3.8-flash-next|qwen)
-    MODEL_SHARD1="${MODEL_SHARD1:?MODEL_SHARD1 is not set}"
+    MODEL_QUANT="${MODEL_QUANT:-UD-IQ3_XXS}"
+    if [ -z "${MODEL_SHARD1:-}" ]; then
+      MODEL_SHARD1="$(find "/models/$MODEL_QUANT" -maxdepth 1 -name '*-00001-of-*.gguf' 2>/dev/null | sort | head -n 1 || true)"
+      [ -n "$MODEL_SHARD1" ] || die "no model in /models/$MODEL_QUANT: download it and mount its folder at /models (README, \"Download the model\")"
+    fi
     [ -f "$MODEL_SHARD1" ] || die "model file not found: $MODEL_SHARD1"
+    # Only one GPU's render node is given to the container; HIP sees it as device 0.
+    export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
     CTX_SIZE="${CTX_SIZE:-262144}"
     MODEL_ALIAS="${MODEL_ALIAS:-qwen3.8-Flash}"
     STRATA_KV="${STRATA_KV:-int8}"
@@ -62,7 +85,12 @@ case "$MODEL" in
     # beside them (index, tokenizer, about 1.4 GB of small tensors), built once in about a
     # minute. native_experts.txt is written last, so its presence means the pack is complete.
     # The lock stops two servers that start together from building it at the same time.
-    PACK="$DATA/packs/$(basename "$(dirname "$MODEL_SHARD1")")"
+    # Each Strata release gets its own folder (packs/UD-IQ3_XXS-v0.2.33), so a pack built by
+    # another release is never reused: after an upgrade the first start builds a new one, and
+    # the previous release still finds its own if you roll back.
+    RELEASE="$(awk 'NR == 1 { print $2 }' /opt/strata/BUILD-INFO 2>/dev/null || true)"
+    [[ "$RELEASE" =~ ^v[0-9][0-9A-Za-z._-]*$ ]] || RELEASE=""
+    PACK="$DATA/packs/$(basename "$(dirname "$MODEL_SHARD1")")${RELEASE:+-$RELEASE}"
     (
       flock 9
       if [ ! -f "$PACK/native_experts.txt" ]; then
@@ -82,6 +110,17 @@ case "$MODEL" in
       log "MTP draft layer: on ($MTP_DIR)"
     else
       log "MTP draft layer: not prepared in $MTP_DIR, running without it (run strata-prepare-mtp)"
+    fi
+
+    # The 28.8 GB embedding table is read through the page cache (--ple-io mmap below), which
+    # Linux empties when memory gets tight. A helper keeps the table locked in RAM for as long
+    # as this server runs. Two servers on one machine lock the same pages, so it is held once.
+    # It needs "--ulimit memlock=-1"; without it the helper says so and the server runs on.
+    if [ "${STRATA_LOCK_EMBEDDINGS:-on}" = off ]; then
+      log "embedding table: not locked in RAM (STRATA_LOCK_EMBEDDINGS=off)"
+    else
+      log "embedding table: locking it in RAM in the background"
+      strata-lock-embeddings "$(dirname "$MODEL_SHARD1")" &
     fi
 
     if [ "$STRATA_VISION" != off ] && [ ! -f "$MMPROJ_FILE" ]; then
@@ -128,8 +167,8 @@ if model.startswith("qwen"):
         "--expert-cache", "auto",
         "--prefill", "auto",
         "--kv", env["STRATA_KV"],
-        # Read the 28.8 GB embedding table through the page cache; the embed-cache service
-        # keeps it in RAM, shared by every server on the machine.
+        # Read the 28.8 GB embedding table through the page cache; strata-lock-embeddings
+        # (started above) keeps it in RAM, shared by every server on the machine.
         "--ple-io", "mmap",
         "--vram-reserve-mib", "1024",
         "--max-context", env["CTX_SIZE"],
@@ -173,6 +212,9 @@ if model.startswith("qwen") and vision in ("gpu", "cpu"):
     else:
         section.update(exe="/opt/strata/bin/strata-vision", gpu=False)
     cfg["vision"] = section
+    # The engine needs --vision as well as the section; without it the server adds the flag
+    # itself and logs a warning at every start.
+    args.append("--vision")
 with open(sys.argv[1], "w") as fh:
     json.dump(cfg, fh, indent=2)
 print("[entrypoint] engine:", exe, " ".join(args), flush=True)

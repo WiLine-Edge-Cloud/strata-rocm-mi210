@@ -9,16 +9,16 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  build-checks:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: shellcheck
-        run: shellcheck --external-sources docker/*.sh scripts/*.sh
+        run: shellcheck --external-sources docker/*.sh
 
       - name: python syntax
-        run: python3 -m py_compile scripts/lock-embeddings.py
+        run: python3 -m py_compile docker/lock-embeddings.py
 
       - name: hadolint
         uses: hadolint/hadolint-action@v3.1.0
@@ -26,12 +26,14 @@ jobs:
           dockerfile: docker/Dockerfile
           failure-threshold: error
 
-      - name: compose file
-        run: |
-          cp .env.example .env
-          mkdir -p secrets && echo placeholder > secrets/api-key
-          docker compose config --quiet
-          COMPOSE_PROFILES=inkling docker compose config --quiet
+      # The two parts of the image that need no ROCm, built from the real Dockerfile on a plain
+      # Ubuntu base. The first fails if the release tag has moved off the pinned commit or a
+      # patch no longer applies. The second compiles strata-inkling (CPU backend).
+      - name: pinned source and patches
+        run: docker build --target source --build-arg ROCM_IMAGE=ubuntu:24.04 docker/
 
-  # The image itself is not built here: the ROCm base image and the HIP compile need more disk
+      - name: inkling engine (CPU)
+        run: docker build --target inkling-cpu --build-arg ROCM_IMAGE=ubuntu:24.04 docker/
+
+  # The whole image is not built here: the ROCm base image and the HIP compile need more disk
   # and time than a hosted runner offers. Build and test it on an MI210 host (docs/VALIDATION.md).

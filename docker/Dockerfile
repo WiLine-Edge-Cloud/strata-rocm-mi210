@@ -15,6 +15,11 @@
 #                      runs on a wave64 Instinct card yet. Skip it with --build-arg INKLING=off.
 #   the Python server  OpenAI- and Anthropic-compatible API, from Strata's terminal/ folder
 #
+# Commands in the image
+#   strata-entrypoint        starts the server (the default)
+#   strata-prepare-mtp       builds Qwen's MTP draft layer, once
+#   strata-lock-embeddings   keeps Qwen's embedding table in RAM (the entrypoint starts it)
+#
 # Nothing comes from third-party forks or prebuilt binaries: the source is the official
 # repository at a pinned release and the build fails if the tag no longer points at the
 # expected commit.
@@ -56,11 +61,22 @@ RUN git clone --depth 1 --branch "${STRATA_TAG}" "${STRATA_REPO}" /opt/strata \
          echo "ERROR: tag ${STRATA_TAG} is commit ${actual}, expected ${STRATA_COMMIT}" >&2; exit 1; \
        fi
 
-# Up to v0.2.16 two CUDA-to-HIP aliases were missing from the compat header and had to be added
-# here. Upstream has them since; this check fails loudly if a future release drops them again.
+# Upstream's wave64 (gfx906) build path does not compile at this release; Strata's maintainers say of
+# it that it "is checked to compile and nothing more". The fixes, all small and reviewable:
+#   hip_compat_extra.h   six CUDA runtime names missing from the compat header, each mapped to the HIP
+#                        name of the same meaning (guarded: a no-op once upstream adds them)
+#   patches/0001         a hipBLASLt call that is guarded on __HIPCC__ alone, while the function it
+#                        calls only exists when hipBLASLt is linked (it is not on this path)
+#   patches/0002         "deferred GDN" (opt-in, off by default) is CUDA-only: refuse it on gfx906 as
+#                        upstream does on the other non-CUDA backends, and stub its two host wrappers
+# plus, in the build below, a forced include of the compat header so that every HIP source sees the
+# CUDA names before its own headers use them.
+COPY hip_compat_extra.h /tmp/hip_compat_extra.h
+COPY patches/ /tmp/patches/
 RUN H=/opt/strata/engine/include/strata/platform/hip_compat/strata_hip.h \
-    && grep -q 'define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange' "$H" \
-    && grep -q 'define cudaStreamCreateWithPriority hipStreamCreateWithPriority' "$H"
+    && cat /tmp/hip_compat_extra.h >> "$H" \
+    && for p in /tmp/patches/*.patch; do echo "applying $(basename "$p")"; git -C /opt/strata apply "$p"; done \
+    && git -C /opt/strata diff --stat
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +94,7 @@ ARG BUILD_JOBS
 RUN cmake -S /opt/strata/engine -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DSTRATA_HIP_GFX906=ON -DCMAKE_HIP_ARCHITECTURES="${GPU_ARCH}" \
         -DSTRATA_BUILD_INKLING=OFF -DSTRATA_BUILD_INKLING2=OFF \
+        "-DCMAKE_HIP_FLAGS=-include /opt/strata/engine/include/strata/platform/hip_compat/strata_hip.h" \
         -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
     && ninja -C /build -j "${BUILD_JOBS}" strata strata-device
 
@@ -145,7 +162,8 @@ RUN python3 -m venv /opt/strata-venv \
 
 COPY entrypoint.sh /usr/local/bin/strata-entrypoint
 COPY prepare-mtp.sh /usr/local/bin/strata-prepare-mtp
-RUN chmod 0755 /usr/local/bin/strata-entrypoint /usr/local/bin/strata-prepare-mtp \
+COPY lock-embeddings.py /usr/local/bin/strata-lock-embeddings
+RUN chmod 0755 /usr/local/bin/strata-entrypoint /usr/local/bin/strata-prepare-mtp /usr/local/bin/strata-lock-embeddings \
     && printf '%s\n' "strata ${STRATA_TAG} (${STRATA_COMMIT}) rocm ${ROCM_VERSION} ${GPU_ARCH}" > /opt/strata/BUILD-INFO
 
 ENV PATH=/opt/strata-venv/bin:/opt/strata/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Keep the model's per-layer embedding table in RAM, shared by all server containers.
 
-Strata runs with `--ple-io mmap` (llama.cpp with `--lazy-mode auto`), so it reads rows
-of the 28.8 GB `per_layer_token_embd.weight` tensor from the file on demand instead of
-each server holding a private copy. That is only fast when those file pages are already
-in the Linux page cache: measured 46.8 tok/s warm versus 31.7 tok/s cold on an MI210.
+The image carries this as strata-lock-embeddings. The entrypoint starts it in the
+background beside the server; it also runs on its own in a second container.
+
+Strata runs with `--ple-io mmap`, so it reads rows of the 28.8 GB
+`per_layer_token_embd.weight` tensor from the file on demand instead of each server
+holding a private copy. That is only fast while those file pages are in the Linux page
+cache, which is empty after a reboot and is the first thing Linux shrinks when memory
+gets tight. With llama.cpp reading the same file the same way on an MI210, generation
+ran at 46.8 tok/s with the table in RAM and 31.7 tok/s without. The figure has not been
+measured again with Strata.
 
 This script finds that tensor in the GGUF shards, maps it and mlock()s it, so the
 pages are loaded once, cannot be evicted, and are shared by every container that
 maps the same file. It then sleeps until stopped; stopping it releases the RAM.
 
-Usage: lock-embeddings.py /models/UD-Q3_K_XL [tensor-name]
-Needs CAP_IPC_LOCK. Standard library only.
+Usage: strata-lock-embeddings /models/UD-IQ3_XXS [tensor-name]
+Needs "docker run --ulimit memlock=-1" or CAP_IPC_LOCK. Standard library only.
 """
 import ctypes
 import glob
@@ -134,7 +140,7 @@ def main():
         if libc.mlock(addr + done, n) != 0:
             err = ctypes.get_errno()
             sys.exit(f"lock-embeddings: mlock failed after {done / 2**30:.1f} GiB: {os.strerror(err)} "
-                     "(needs CAP_IPC_LOCK and enough free RAM)")
+                     "(needs \"docker run --ulimit memlock=-1\" and enough free RAM); the server runs on without the lock")
         done += n
         if done % (4 * CHUNK) == 0 or done == map_len:
             log(f"locked {done / 2**30:.1f} of {map_len / 2**30:.1f} GiB")

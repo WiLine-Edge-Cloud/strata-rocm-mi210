@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepare Qwen3.8-Flash-Next's MTP draft layer for Strata, inside the image.
 #
-#   docker compose run --rm --entrypoint strata-prepare-mtp qwen
+#   docker run --rm -v "$PWD/data:/data" --entrypoint strata-prepare-mtp strata-rocm-mi210:v0.2.33-rocm10.2.0
 #
 # Strata does not read the llama.cpp draft-head GGUF. Its tools download only the model's
 # 31 mtp.* tensors (about 6 GB) from the original checkpoint on Hugging Face at a pinned

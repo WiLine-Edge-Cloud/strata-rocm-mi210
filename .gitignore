@@ -1,6 +1,5 @@
-# Never commit: settings, the API key, model files, runtime data.
-.env
-.env.bak-*
+# Never commit: the API key, model files, runtime data.
+api-key
 secrets/
 models/
 data/
